@@ -322,7 +322,7 @@ def _parts_of(content):
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
 # encrypted_content.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
-                                               "tool_addition")
+                                               "tool_addition", "mcp_tool_use", "mcp_tool_result")
 
 
 def _check_parts(content, path: str, kinds):

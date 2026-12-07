@@ -37,7 +37,7 @@ ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay str
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
-CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call", "mcp_call")
 
 
 class ResponsesError(ValueError):
@@ -275,6 +275,29 @@ def input_messages(req: dict) -> list[dict]:
                 "_call_id": item.get("call_id")})
             if item.get("call_id"):
                 unanswered.add(item.get("call_id"))
+        elif kind == "mcp_call":
+            # Server-executed MCP tool item echoed back in a later turn's input.
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                raise ResponsesError("an mcp_call needs a name", f"{param}.name")
+            server_label = item.get("server_label")
+            full_name = (f"{server_label}__{name}"
+                         if isinstance(server_label, str) and server_label and "__" not in name else name)
+            args = _arguments(item.get("arguments"), param + ".arguments")
+            call_id = item.get("id") or item.get("call_id")
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({"function": {"name": full_name, "arguments": args},
+                                                        "_call_id": call_id})
+            out_val, err_val = item.get("output"), item.get("error")
+            if out_val is not None:
+                result_text = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+            elif err_val is not None:
+                result_text = err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False)
+            else:
+                result_text = ""
+            messages.append({"role": "tool", "content": result_text, "_call_id": call_id})
+            open_turn = None
+            thinking.clear()
         elif kind in ("function_call_output", "custom_tool_call_output", "multi_agent_call_output", "tool_search_output"):
             if kind == "tool_search_output":         # declared below, once the results are in the model's order
                 messages.append({"role": "tool", "content": "", "_found": (item, param), "_call_id": item.get("call_id")})
@@ -665,6 +688,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._mcp_items = {}                         # raw MCP call id -> open mcp_call output item
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -800,6 +824,53 @@ class Assembler:
                 item["arguments"] = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
             out += self.close("completed")
         return out
+
+    def feed_mcp(self, ev: dict) -> list[dict]:
+        """Convert server-executed MCP progress (`run_with_mcp`) into OpenAI Responses `mcp_call` items."""
+        if not isinstance(ev, dict):
+            return []
+        event = ev.get("event")
+        raw_id = ev.get("id")
+        if event == "call":
+            out = self.close()
+            call_id = str(raw_id) if raw_id else new_id("mcp")
+            server_label = ev.get("server") or "strata"
+            tool_name = ev.get("tool") or ev.get("name") or "mcp_tool"
+            args = ev.get("arguments")
+            args_str = args if isinstance(args, str) else json.dumps(args if args is not None else {}, ensure_ascii=False)
+            item = {
+                "id": call_id,
+                "type": "mcp_call",
+                "status": "in_progress",
+                "server_label": str(server_label),
+                "name": str(tool_name),
+                "arguments": args_str,
+                "output": None,
+                "error": None,
+            }
+            self._mcp_items[raw_id if raw_id is not None else call_id] = item
+            out += self._open(item)
+            return out
+        if event == "result":
+            item = self._mcp_items.pop(raw_id, None)
+            if item is None:
+                return []
+            text = ev.get("text")
+            text = "" if text is None else (text if isinstance(text, str) else str(text))
+            ok = bool(ev.get("ok", True))
+            if ok:
+                item["output"] = text
+                item["error"] = None
+            else:
+                item["output"] = None
+                item["error"] = text or "tool execution failed"
+            status = "completed" if ok else "failed"
+            if self.item is item:
+                return self.close(status)
+            item["status"] = status
+            at = self.response["output"].index(item)
+            return [self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item))]
+        return []
 
     def _release(self, text: str, status=None) -> list[dict]:
         """A held structured answer (or the words written beside a tool call) as one message item."""
