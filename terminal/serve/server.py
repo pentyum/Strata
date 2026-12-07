@@ -4686,6 +4686,9 @@ class Service:
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.mcp_for_all_clients: bool = (               # opt-in: expose MCP tools to OpenAI/Anthropic/Responses APIs too
+            os.environ.get("STRATA_MCP_FOR_ALL_CLIENTS", "").strip().lower() in ("1", "true", "yes", "on")
+        )
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
@@ -7279,7 +7282,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, callable_tools=None, deferred=False):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -7293,9 +7296,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     total, rounds, done = 0, 0, None
     finalizing = False
     messages = list(messages)
+    run_tools = callable_tools if callable_tools is not None else tools
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
+        for kind, x in svc.run(ids, thinking, run_tools, max_new, sampling, cancel, declared_only=True,
+                               deferred=deferred):
             if kind == "done":
                 done = x
                 continue
@@ -7364,7 +7369,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         messages += [{"role": "tool", "content": r} for r in results]
         if rounds >= max_rounds:
             finalizing = True
-            tools = None
+            tools = run_tools = None
             system_end = next((index for index, message in enumerate(messages)
                                if message.get("role") not in ("system", "developer")), len(messages))
             messages.insert(system_end, {"role": "system", "content":
@@ -7373,7 +7378,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, req=sampling, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -7402,7 +7407,8 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  emit_mcp: bool = True):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -7449,10 +7455,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
-            yield from first()
-            c = chunk({})
-            c["strata_mcp"] = x
-            yield c
+            if emit_mcp:
+                yield from first()
+                c = chunk({})
+                c["strata_mcp"] = x
+                yield c
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
@@ -7561,7 +7568,8 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                     deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -7572,10 +7580,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+    for kind, x in (run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                        declared_only=True, deferred=deferred)):
         if kind == "ping":
             yield None
+            continue
+        if kind == "mcp":
             continue
         if kind == "event":
             ev: Event = x
@@ -8914,10 +8924,15 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            explicit_mcp = req.get("strata_mcp") is True
+            auto_mcp = (not explicit_mcp and svc.mcp_for_all_clients and validator is None and not force
+                        and tool_choice_of(req.get("tool_choice"))[0] != "none"
+                        and not self._foreign_origin())
+            use_mcp = (explicit_mcp or auto_mcp) and svc.mcp is not None
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
+            extra = []
             if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                if explicit_mcp and not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
                     return
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
@@ -8935,7 +8950,8 @@ def make_handler(svc: Service):
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
+                                   emit_mcp=explicit_mcp)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -9026,7 +9042,7 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
+                ids, thinking, tools, max_new, asm, validator, req, force, mcp_ctx = self._responses_prepare(req, cancel)
             except ClientGone:
                 self._note(outcome="disconnected")
                 return
@@ -9046,7 +9062,10 @@ def make_handler(svc: Service):
                 yield from asm.start()
                 done = None
                 quiet = time.monotonic()                     # #7132: the last time a byte went out
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                run = (run_with_mcp(svc, svc.mcp, mcp_ctx[0], tools, mcp_ctx[1], ids, thinking, max_new,
+                                    int(req.get("max_output_tokens") or 0), req, cancel, mcp_ctx[2])
+                       if mcp_ctx is not None else None)
+                for kind, x in (run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force)):
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
@@ -9178,6 +9197,17 @@ def make_handler(svc: Service):
                 svc.validate_loop_request(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
+            mcp_extra = []
+            use_mcp = (svc.mcp is not None and svc.mcp_for_all_clients and validator is None and not force
+                       and tool_choice_of(req.get("tool_choice"))[0] != "none"
+                       and not self._foreign_origin())
+            if use_mcp:
+                svc.mcp.wait(10)
+                own = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+                mcp_extra = svc.mcp.template_tools(exclude=own)
+                use_mcp = bool(mcp_extra)
+                if use_mcp:
+                    tools = (tools or []) + mcp_extra
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -9210,8 +9240,9 @@ def make_handler(svc: Service):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
+            mcp_ctx = (messages, kw, {t["name"] for t in mcp_extra}) if use_mcp else None
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req, force
+            return ids, thinking, tools, max_new, asm, validator, req, force, mcp_ctx
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
@@ -9231,6 +9262,18 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = callable_tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+            mcp_extra = []
+            use_mcp = (svc.mcp is not None and svc.mcp_for_all_clients and not force
+                       and tool_choice_of(req.get("tool_choice"))[0] != "none"
+                       and not self._foreign_origin())
+            if use_mcp:
+                svc.mcp.wait(10)
+                own = {t.get("name") for t in (callable_tools or tools or []) if isinstance(t, dict)}
+                mcp_extra = svc.mcp.template_tools(exclude=own)
+                use_mcp = bool(mcp_extra)
+                if use_mcp:
+                    tools = (tools or []) + mcp_extra
+                    callable_tools = (callable_tools or []) + mcp_extra
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
@@ -9238,8 +9281,9 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            eff_kw = kw
             try:
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(messages, tools, eff_kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
             # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Under the
@@ -9253,13 +9297,16 @@ def make_handler(svc: Service):
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
-                kw_no_think = {**kw, "enable_thinking": False}
+                eff_kw = {**kw, "enable_thinking": False}
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, tools, eff_kw, req_max, force=force, req=req, cancel=cancel)
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+            run = run_with_mcp(svc, svc.mcp, messages, tools, eff_kw, ids, thinking, max_new, req_max, req, cancel,
+                               {t["name"] for t in mcp_extra}, callable_tools=callable_tools,
+                               deferred=deferred) if use_mcp else None
+            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, run=run, force=force,
                                       deferred=deferred)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
@@ -10505,12 +10552,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if hub is not None:
         import atexit
         svc.mcp = hub
+        if cfg.get("mcp_for_all_clients") is True or (
+            isinstance(cfg.get("mcp"), dict) and cfg["mcp"].get("all_clients") is True
+        ):
+            svc.mcp_for_all_clients = True
         # #2343: tool images reach a model that reads pictures unless the config says "image_results": false
         hub.settings["image_results"] = resolve_image_results(hub.settings, svc.has_vision())
         if hub.settings["image_results"]:
             hub.media_dir = Path(a.config).with_suffix(".tool-media") if a.config else Path.cwd() / ".tool-media"
-        print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
-              f"chat: {', '.join(hub.servers)}", flush=True)
+        scope = "all API clients and the web app" if svc.mcp_for_all_clients else "the web app's chat"
+        print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for {scope}: "
+              f"{', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
