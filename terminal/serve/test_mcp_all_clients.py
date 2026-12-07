@@ -93,10 +93,83 @@ class McpAllClients(unittest.TestCase):
         self.assertEqual(code, 200, text)
         data = json.loads(text)
         self.assertEqual(data["stop_reason"], "end_turn")
+        uses = [b for b in data["content"] if b.get("type") == "mcp_tool_use"]
+        results = [b for b in data["content"] if b.get("type") == "mcp_tool_result"]
+        self.assertEqual(len(uses), 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(uses[0]["name"], "fake__echo")
+        self.assertEqual(uses[0]["server_name"], "fake")
+        self.assertEqual(uses[0]["input"], {"text": "from-anthropic"})
+        self.assertEqual(results[0]["tool_use_id"], uses[0]["id"])
+        self.assertFalse(results[0]["is_error"])
+        self.assertIn("from-anthropic", results[0]["content"][0]["text"])
         joined = "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
         self.assertEqual(joined, "Let me check.Done anthropic.")
         self.assertEqual(len(self.engine.prompts), 2)
         self.assertIn("from-anthropic", self.engine.prompt_text(1))
+
+    def test_anthropic_messages_stream_emits_mcp_tool_blocks_and_replays_cleanly(self):
+        self.start(
+            call_script("fake__echo", text="stream-query"),
+            "</think>\n\nAnswered after search.",
+            "</think>\n\nTurn two reply.",
+        )
+        code, text = self.post(
+            "/v1/messages",
+            {"model": "m", "max_tokens": 512, "messages": [{"role": "user", "content": "search"}], "stream": True},
+        )
+        self.assertEqual(code, 200, text)
+        events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+        starts = [e for e in events if e.get("type") == "content_block_start"]
+        stops = [e for e in events if e.get("type") == "content_block_stop"]
+        self.assertEqual([e["index"] for e in starts], list(range(len(starts))))
+        self.assertEqual([e["index"] for e in stops], list(range(len(starts))))
+        types = [e["content_block"]["type"] for e in starts]
+        self.assertIn("mcp_tool_use", types)
+        self.assertIn("mcp_tool_result", types)
+        use_i, res_i = types.index("mcp_tool_use"), types.index("mcp_tool_result")
+        self.assertLess(use_i, res_i)
+        use_block = starts[use_i]["content_block"]
+        res_block = starts[res_i]["content_block"]
+        self.assertEqual(use_block["name"], "fake__echo")
+        self.assertEqual(use_block["server_name"], "fake")
+        self.assertEqual(use_block["input"], {"text": "stream-query"})
+        self.assertEqual(res_block["tool_use_id"], use_block["id"])
+        self.assertFalse(res_block["is_error"])
+        self.assertIn("stream-query", res_block["content"][0]["text"])
+        delta_events = [e for e in events if e.get("type") == "message_delta"]
+        self.assertEqual(delta_events[-1]["delta"]["stop_reason"], "end_turn")
+
+        # Turn 2: replaying assistant content containing mcp_tool_use + mcp_tool_result succeeds cleanly.
+        code2, text2 = self.post(
+            "/v1/messages",
+            {
+                "model": "m",
+                "max_tokens": 512,
+                "messages": [
+                    {"role": "user", "content": "search"},
+                    {"role": "assistant", "content": [use_block, res_block, {"type": "text", "text": "Answered after search."}]},
+                    {"role": "user", "content": "follow up"},
+                ],
+                "stream": False,
+            },
+        )
+        self.assertEqual(code2, 200, text2)
+        self.assertEqual(json.loads(text2)["stop_reason"], "end_turn")
+
+    def test_anthropic_messages_mcp_tool_error(self):
+        self.start(call_script("fake__fail"), "</think>\n\nHandled failure.")
+        code, text = self.post(
+            "/v1/messages",
+            {"model": "m", "max_tokens": 512, "messages": [{"role": "user", "content": "fail"}], "stream": False},
+        )
+        self.assertEqual(code, 200, text)
+        data = json.loads(text)
+        results = [b for b in data["content"] if b.get("type") == "mcp_tool_result"]
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["is_error"])
+        self.assertIn("it failed on purpose", results[0]["content"][0]["text"])
+        self.assertEqual(data["stop_reason"], "end_turn")
 
     def test_anthropic_client_own_tool_passes_through(self):
         self.start(call_script("client_bash", cmd="ls"))
@@ -120,7 +193,11 @@ class McpAllClients(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)
 
     def test_openai_responses_auto_mcp(self):
-        self.start(call_script("fake__echo", text="from-responses"), "</think>\n\nDone responses.")
+        self.start(
+            call_script("fake__echo", text="from-responses"),
+            "</think>\n\nDone responses.",
+            "</think>\n\nTurn two responses.",
+        )
         code, text = self.post(
             "/v1/responses",
             {"model": "m", "input": "hi", "stream": False},
@@ -128,6 +205,14 @@ class McpAllClients(unittest.TestCase):
         self.assertEqual(code, 200, text)
         data = json.loads(text)
         self.assertEqual(data["status"], "completed")
+        mcp_items = [item for item in data.get("output", []) if item.get("type") == "mcp_call"]
+        self.assertEqual(len(mcp_items), 1)
+        self.assertEqual(mcp_items[0]["status"], "completed")
+        self.assertEqual(mcp_items[0]["server_label"], "fake")
+        self.assertEqual(mcp_items[0]["name"], "echo")
+        self.assertEqual(json.loads(mcp_items[0]["arguments"]), {"text": "from-responses"})
+        self.assertIn("from-responses", mcp_items[0]["output"])
+        self.assertIsNone(mcp_items[0]["error"])
         out_text = "".join(
             part.get("text", "")
             for item in data.get("output", [])
@@ -138,6 +223,48 @@ class McpAllClients(unittest.TestCase):
         self.assertEqual(out_text, "Let me check.Done responses.")
         self.assertEqual(len(self.engine.prompts), 2)
         self.assertIn("from-responses", self.engine.prompt_text(1))
+
+        # Turn 2: replaying the mcp_call output item in input succeeds and preserves tool call + result in prompt.
+        code2, text2 = self.post(
+            "/v1/responses",
+            {
+                "model": "m",
+                "input": [
+                    {"type": "message", "role": "user", "content": "hi"},
+                    mcp_items[0],
+                    {"type": "message", "role": "assistant", "content": "Done responses."},
+                    {"type": "message", "role": "user", "content": "next"},
+                ],
+                "stream": False,
+            },
+        )
+        self.assertEqual(code2, 200, text2)
+        self.assertEqual(json.loads(text2)["status"], "completed")
+        self.assertIn("fake__echo", self.engine.prompt_text(2))
+        self.assertIn("from-responses", self.engine.prompt_text(2))
+
+    def test_openai_responses_stream_emits_mcp_call_and_error(self):
+        self.start(call_script("fake__fail"), "</think>\n\nResponses handled failure.")
+        code, text = self.post(
+            "/v1/responses",
+            {"model": "m", "input": "trigger failure", "stream": True},
+        )
+        self.assertEqual(code, 200, text)
+        events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+        added = [e for e in events if e.get("type") == "response.output_item.added" and e["item"].get("type") == "mcp_call"]
+        done = [e for e in events if e.get("type") == "response.output_item.done" and e["item"].get("type") == "mcp_call"]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(len(done), 1)
+        self.assertEqual(added[0]["item"]["status"], "in_progress")
+        self.assertEqual(added[0]["item"]["server_label"], "fake")
+        self.assertEqual(added[0]["item"]["name"], "fail")
+        self.assertEqual(done[0]["item"]["status"], "failed")
+        self.assertIsNone(done[0]["item"]["output"])
+        self.assertIn("it failed on purpose", done[0]["item"]["error"])
+        self.assertEqual(done[0]["item"]["id"], added[0]["item"]["id"])
+        completed = [e for e in events if e.get("type") == "response.completed"]
+        self.assertEqual(len(completed), 1)
+        self.assertTrue(any(it.get("type") == "mcp_call" for it in completed[0]["response"]["output"]))
 
 
 if __name__ == "__main__":

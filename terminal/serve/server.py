@@ -7569,7 +7569,7 @@ def structured_chunks(chunks, validator):
 
 # ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
-                     deferred=False):
+                     deferred=False, emit_mcp: bool = True):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -7580,12 +7580,56 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+    emitted_mcp = {}                               # raw MCP call id -> emitted mcp_tool_use id
     for kind, x in (run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                                         declared_only=True, deferred=deferred)):
         if kind == "ping":
             yield None
             continue
         if kind == "mcp":
+            if not emit_mcp or not isinstance(x, dict):
+                continue
+            event = x.get("event")
+            raw_id = x.get("id")
+            if event == "call":
+                if open_kind is not None:
+                    yield close()
+                    open_kind = None
+                index += 1
+                call_id = str(raw_id) if raw_id else f"mcptoolu_{uuid.uuid4().hex[:24]}"
+                call_name = str(x.get("name") or x.get("tool") or "mcp_tool")
+                server_name = str(x.get("server") or "strata")
+                args = x.get("arguments")
+                if not isinstance(args, dict):
+                    args = {} if args is None else {"input": args}
+                block = {
+                    "type": "mcp_tool_use",
+                    "id": call_id,
+                    "name": call_name,
+                    "server_name": server_name,
+                    "input": args,
+                }
+                emitted_mcp[raw_id if raw_id is not None else call_id] = call_id
+                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+                yield "content_block_stop", {"type": "content_block_stop", "index": index}
+            elif event == "result":
+                call_id = emitted_mcp.pop(raw_id, None)
+                if call_id is None:
+                    continue
+                if open_kind is not None:
+                    yield close()
+                    open_kind = None
+                index += 1
+                text = x.get("text")
+                text = "" if text is None else (text if isinstance(text, str) else str(text))
+                block = {
+                    "type": "mcp_tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": not bool(x.get("ok", True)),
+                    "content": [{"type": "text", "text": text}],
+                }
+                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+                yield "content_block_stop", {"type": "content_block_stop", "index": index}
             continue
         if kind == "event":
             ev: Event = x
@@ -9069,6 +9113,11 @@ def make_handler(svc: Service):
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
+                    elif kind == "mcp":
+                        out = asm.feed_mcp(x)
+                        if out:
+                            quiet = time.monotonic()
+                            yield from out
                     elif kind == "event":
                         out = asm.feed(x)
                         if out:
